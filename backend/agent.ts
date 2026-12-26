@@ -965,6 +965,20 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
       this.registerTool(tool);
     }
 
+    // Third-party nodal-tool-* plugins (allow-listed; see tools/plugins.ts). A
+    // value-moving plugin joins the set the approval gate uses.
+    for (const { packageName, tool } of loadPlugins(process.env, (name, err) =>
+      logger.error({ plugin: name, error: err.message }, 'Plugin not loaded')
+    )) {
+      try {
+        this.registerTool(tool);
+        if (tool.valueMoving) (VALUE_MOVING_TASK_TYPES as Set<TaskType>).add(tool.name);
+        logger.info({ plugin: packageName, tool: tool.name }, 'Plugin loaded');
+      } catch (err) {
+        logger.error({ plugin: packageName, error: (err as Error).message }, 'Plugin not loaded');
+      }
+    }
+
     // ── Register event listeners — every registration is mirrored in destroy() ──
     const onError = (err: Error) => {
       const safe = err.message.replace(/S[A-Z2-7]{55}/g, '[REDACTED]');
@@ -1673,6 +1687,7 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
   ): Promise<AgentResult> {
     this.activeTasks++;
     this.emit('task:started', { taskType: task.type, correlationId });
+    recordTask(correlationId, task); // no-op unless NODAL_RECORD_DIR is set
     const startMs = Date.now();
 
     taskLog.info({ taskType: task.type }, 'Running task');

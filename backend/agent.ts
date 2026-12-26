@@ -678,6 +678,13 @@ export interface AgentResult {
 }
 
 /**
+ * Tasks that are ALWAYS held for human approval, whatever the thresholds say
+ * and whoever submits them (chat, planner, MCP, API). They change the agent's
+ * own safety rules, so they must never apply on their own.
+ */
+export const ALWAYS_APPROVAL_TASK_TYPES: ReadonlySet<TaskType> = new Set<TaskType>(['policy_change']);
+
+/**
  * Tasks that sign and submit a transaction from the agent account. These are
  * halted while the kill switch is engaged; every other task is read-only and
  * keeps working.
@@ -1422,6 +1429,14 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     const approval = getPendingApproval(id);
     if (!approval) return null;
     const decidedBy = approver ?? 'admin';
+
+    // A policy change can name the one approver allowed to approve it (#1169).
+    if (approval.taskType === 'policy_change') {
+      const required = (approval.payload as { approver?: unknown } | null)?.approver;
+      if (typeof required === 'string' && required !== decidedBy) {
+        throw new PolicyViolationError(`This policy change can only be approved by "${required}"`);
+      }
+    }
 
     if (this.needsMultipleApprovers(approval)) {
       const voteCount = recordApprovalVote(id, decidedBy);

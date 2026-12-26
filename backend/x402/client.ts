@@ -78,6 +78,7 @@ export async function httpFetch(url: string, options: HttpFetchOptions = {}): Pr
 }
 
 import { x402Client, x402HTTPClient } from '@x402/core/client';
+import { X402HoldError, holdOverrides, runGuards, type X402Guard, type X402PaymentContext } from './guards';
 import type { PaymentRequired, PaymentRequirements, SettleResponse } from '@x402/core/types';
 import { ExactStellarScheme } from '@x402/stellar/exact/client';
 import type { ClientStellarSigner, RpcConfig } from '@x402/stellar';
@@ -88,7 +89,7 @@ import { x402PaymentsTotal } from '../metrics';
 import { fromStroops, toStroops, tryToStroops } from '../utils/amount';
 import { toCaip2 } from '../network';
 import { assetKeyForPaymentAsset, spendingTracker } from '../spending_tracker';
-import { PolicyViolationError } from '../errors';
+import { PolicyViolationError, RpcUnavailableError } from '../errors';
 import type { Signer } from '../signer';
 import { resolveNetworkPassphrase, sorobanServer } from '../rpc_client';
 
@@ -194,53 +195,6 @@ function atomicAmountToStroops(amount: string): bigint {
 }
 
 /**
- * Map the SAC contract address a requirement pays in (`req.asset`) back to the
- * spending tracker's canonical asset key (`CODE:ISSUER` or `XLM`), so per-asset
- * SPENDING_LIMITS apply to the asset actually paid. The default x402 asset and
- * every `X402_ALLOWED_ASSETS` entry are recognised; anything else is keyed by
- * the contract address itself, which SPENDING_LIMITS_ALLOW_UNKNOWN then governs.
- */
-function assetKeyForRequirement(asset: string): string {
-  if (asset === config.X402_ASSET_CONTRACT) {
-    return assetKey(config.X402_ASSET_CODE, config.X402_ASSET_ISSUER);
-  }
-  if (asset.toUpperCase() === 'XLM') return 'XLM';
-  if (asset.includes(':')) {
-    const [code, issuer] = asset.split(':');
-    return assetKey(code!, issuer);
-  }
-
-  const networkPassphrase = {
-    testnet: Networks.TESTNET,
-    mainnet: Networks.PUBLIC,
-    futurenet: Networks.FUTURENET,
-  }[config.STELLAR_NETWORK];
-
-  if (config.X402_ALLOWED_ASSETS) {
-    for (const entry of config.X402_ALLOWED_ASSETS.split(',').map((s) => s.trim())) {
-      const [code, issuer] = entry.split(':');
-      const sac = entry === 'XLM' ? Asset.native() : new Asset(code!, issuer);
-      if (sac.contractId(networkPassphrase) === asset) {
-        return entry === 'XLM' ? 'XLM' : assetKey(code!, issuer);
-      }
-    }
-  }
-
-  return asset;
-}
-
-/**
- * Convert a PaymentRequirements amount to stroops. In x402 v2 `amount` is in
- * the token's smallest unit; the payable assets are Stellar Asset Contracts
- * wrapping classic assets, which always use 7 decimals, so one atomic unit is
- * exactly one stroop (0.01 USDC is "100000").
- */
-function atomicAmountToStroops(amount: string): bigint {
-  if (!/^\d+$/.test(amount)) throw new Error(`x402 v2: invalid payment amount "${amount}"`);
-  return BigInt(amount);
-}
-
-/**
  * Guard the amount from a PaymentRequirements against AGENT_SPENDING_LIMIT and
  * the mainnet hard cap. Throws with a clear message if either is exceeded.
  */
@@ -269,30 +223,6 @@ function assertAmountWithinLimits(stroops: bigint): void {
  * Guard the `payTo` address against PAYMENT_DESTINATION_POLICY.
  * Mirrors the same logic used by StellarPaymentTool / agent.ts.
  */
-/**
- * Convert a PaymentRequirements amount to stroops. In x402 v2 `amount` is in
- * the token's smallest unit; the payable assets are Stellar Asset Contracts
- * wrapping classic assets, which always use 7 decimals, so one atomic unit is
- * exactly one stroop (0.01 USDC is "100000").
- */
-function atomicAmountToStroops(amount: string): bigint {
-  if (!/^\d+$/.test(amount)) throw new Error(`x402 v2: invalid payment amount "${amount}"`);
-  return BigInt(amount);
-}
-
-/**
- * Refuses a resource URL whose hostname is not in `ALLOWED_X402_ORIGINS`.
- * Unset (default) means any origin is allowed.
- */
-function assertOriginAllowed(url: URL): void {
-  if (!config.ALLOWED_X402_ORIGINS) return;
-
-  const allowedOrigins = new Set(config.ALLOWED_X402_ORIGINS.split(',').map((o) => o.trim()));
-  if (!allowedOrigins.has(url.hostname)) {
-    throw new Error(`x402 v2: untrusted resource origin: ${url.hostname}`);
-  }
-}
-
 function assertPayToAllowed(payTo: string, selfAddress: string): void {
   if (payTo === selfAddress) {
     throw new Error("x402 v2: payTo cannot be the agent's own address");
@@ -432,6 +362,17 @@ function selectRequirements(
 /**
  * Result returned by `X402FetchClient.fetch()`.
  */
+/** Options for {@link X402FetchClient}. */
+export interface X402FetchClientOptions {
+  /** Guards consulted before every payment, in order. */
+  guards?: readonly X402Guard[];
+  /**
+   * Called when a guard holds a payment, before the error is thrown. Return an
+   * approval id to attach to the error (the agent records a pending approval).
+   */
+  onHold?: (error: X402HoldError) => string | undefined | Promise<string | undefined>;
+}
+
 export interface X402FetchResult {
   /** The final HTTP response (200 on success, original non-402 status otherwise). */
   response: Response;
@@ -441,6 +382,12 @@ export interface X402FetchResult {
    * server did not return a settlement header.
    */
   settlement?: SettleResponse | undefined;
+}
+
+/** Per-call options for `X402FetchClient.fetch()`. */
+export interface X402FetchOptions {
+  /** Refuse to pay more than this decimal amount, whatever the agent's limits. */
+  maxAmount?: string;
 }
 
 /**
@@ -464,8 +411,12 @@ export class X402FetchClient {
   private readonly agentAddress: string;
   private readonly agentNetwork: string;
   private readonly allowed: Set<string>;
+  private readonly guards: readonly X402Guard[];
+  private readonly onHold: X402FetchClientOptions['onHold'];
 
-  constructor(signer: Signer) {
+  constructor(signer: Signer, options: X402FetchClientOptions = {}) {
+    this.guards = options.guards ?? [];
+    this.onHold = options.onHold;
     this.agentAddress = signer.publicKey();
     this.agentNetwork = toCaip2(config.STELLAR_NETWORK);
     this.allowed = allowedAssetContracts();
@@ -499,6 +450,7 @@ export class X402FetchClient {
    * @param init - Optional RequestInit forwarded to both the probe and paid requests.
    *   Bodies should be string, Buffer or FormData; a `ReadableStream` body is
    *   buffered (up to 1 MiB) so the paid retry can resend it.
+   * @param options - Per-call limits.
    * @returns The final response and optional settlement details.
    */
   async fetch(url: string | URL, init?: RequestInit, category?: string): Promise<X402FetchResult> {
@@ -547,7 +499,33 @@ export class X402FetchClient {
     // ── 4. Pre-payment guards (before reserving or signing) ──────────────────
     const amountStroops = atomicAmountToStroops(chosen.amount);
     assertAmountWithinLimits(amountStroops);
+    if (options.maxAmount !== undefined && amountStroops > toStroops(options.maxAmount)) {
+      throw new PolicyViolationError(
+        `x402 v2: price ${fromStroops(amountStroops)} exceeds this call's maximum of ${options.maxAmount}`
+      );
+    }
     assertPayToAllowed(chosen.payTo, this.agentAddress);
+
+    // ── 4b. Guards (service catalog, price-spike, ...): hold before signing ───
+    const guardContext: X402PaymentContext = {
+      url: urlStr,
+      origin: new URL(urlStr).origin,
+      path: new URL(urlStr).pathname,
+      amountStroops,
+      payTo: chosen.payTo,
+      asset: chosen.asset,
+    };
+    // An operator-approved payment skips the guards exactly once.
+    if (this.guards.length > 0 && !holdOverrides.consume(urlStr)) {
+      try {
+        await runGuards(this.guards, guardContext);
+      } catch (err) {
+        if (err instanceof X402HoldError && this.onHold) {
+          err.approvalId = await this.onHold(err);
+        }
+        throw err;
+      }
+    }
 
     // ── 5. Reserve spend ─────────────────────────────────────────────────────
     const extraCategory =
@@ -606,6 +584,7 @@ export class X402FetchClient {
     x402PaymentsTotal.inc({ result: settled ? 'settled' : 'failed' });
     if (settled) {
       spendingTracker.commit(reservationId);
+      for (const guard of this.guards) guard.onSettled?.(guardContext);
       log.info(
         { url: urlStr, amount: chosen.amount, asset: chosen.asset, network: chosen.network },
         'x402 v2 payment settled'

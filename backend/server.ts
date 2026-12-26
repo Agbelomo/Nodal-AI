@@ -497,6 +497,12 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
       return;
     }
 
+    // ── GET /.well-known/nodal-agent.{json,toml}: public agent identity (#1155) ──
+    if (isIdentityRequest(req)) {
+      handleIdentityRequest(req, res, createAgentSigner());
+      return;
+    }
+
     // ── GET /approvals ─────────────────────────────────────────────────────
     if (req.method === 'GET' && isPath(req, APPROVALS_PATH)) {
       if (!isAuthenticated(req)) {
